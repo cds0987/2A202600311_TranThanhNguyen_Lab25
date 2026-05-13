@@ -1,10 +1,64 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import time
 from dataclasses import dataclass
 from typing import Any
+
+import numpy as np
+from dotenv import load_dotenv
+
+load_dotenv()
+
+_EMBED_MODEL = "text-embedding-3-small"
+_EMBED_CACHE: dict[str, np.ndarray] = {}
+_openai_client: Any = None
+
+
+def _get_openai_client() -> Any:
+    global _openai_client
+    if _openai_client is None:
+        from openai import OpenAI
+
+        api_key = os.getenv("OPENAI_API_KEY")
+        if not api_key:
+            raise RuntimeError("OPENAI_API_KEY not set")
+        _openai_client = OpenAI(api_key=api_key, timeout=15.0)
+    return _openai_client
+
+
+def _embed(text: str) -> np.ndarray:
+    """Return a unit-normalized embedding for `text` (memoized)."""
+    key = text.strip().lower()
+    if key in _EMBED_CACHE:
+        return _EMBED_CACHE[key]
+    client = _get_openai_client()
+    resp = client.embeddings.create(model=_EMBED_MODEL, input=text)
+    vec = np.array(resp.data[0].embedding, dtype=np.float32)
+    n = np.linalg.norm(vec)
+    if n > 0:
+        vec = vec / n
+    _EMBED_CACHE[key] = vec
+    return vec
+
+
+def embedding_similarity(a: str, b: str) -> float:
+    """Cosine similarity using text-embedding-3-small."""
+    if a == b:
+        return 1.0
+    try:
+        va = _embed(a)
+        vb = _embed(b)
+        return float(np.dot(va, vb))
+    except Exception:
+        # Fall back to token Jaccard if embedding fails.
+        left = set(re.findall(r"\w+", a.lower()))
+        right = set(re.findall(r"\w+", b.lower()))
+        if not left or not right:
+            return 0.0
+        return len(left & right) / len(left | right)
 
 # ---------------------------------------------------------------------------
 # Shared utilities — use these in both ResponseCache and SharedRedisCache
@@ -53,35 +107,48 @@ class ResponseCache:
         self.ttl_seconds = ttl_seconds
         self.similarity_threshold = similarity_threshold
         self._entries: list[CacheEntry] = []
+        self.false_hit_log: list[dict[str, object]] = []
 
     def get(self, query: str) -> tuple[str | None, float]:
+        if _is_uncacheable(query):
+            return None, 0.0
         best_value: str | None = None
+        best_key: str | None = None
         best_score = 0.0
         now = time.time()
         self._entries = [e for e in self._entries if now - e.created_at <= self.ttl_seconds]
         for entry in self._entries:
+            if entry.key == query:
+                return entry.value, 1.0
             score = self.similarity(query, entry.key)
             if score > best_score:
                 best_score = score
                 best_value = entry.value
-        if best_score >= self.similarity_threshold:
+                best_key = entry.key
+        if best_score >= self.similarity_threshold and best_key is not None:
+            if _looks_like_false_hit(query, best_key):
+                self.false_hit_log.append(
+                    {"query": query, "cached_key": best_key, "score": best_score}
+                )
+                return None, best_score
             return best_value, best_score
         return None, best_score
 
     def set(self, query: str, value: str, metadata: dict[str, str] | None = None) -> None:
+        if _is_uncacheable(query):
+            return
         self._entries.append(CacheEntry(query, value, time.time(), metadata or {}))
 
     @staticmethod
-    def similarity(a: str, b: str) -> float:
-        """Very small baseline similarity using token overlap.
+    def _tokens(s: str) -> set[str]:
+        return set(re.findall(r"\w+", s.lower()))
 
-        TODO(student): Improve with embeddings or a deterministic vectorizer.
-        """
-        left = set(a.lower().split())
-        right = set(b.lower().split())
-        if not left or not right:
-            return 0.0
-        return len(left & right) / len(left | right)
+    @staticmethod
+    def similarity(a: str, b: str) -> float:
+        """Embedding cosine similarity (text-embedding-3-small)."""
+        if a == b:
+            return 1.0
+        return embedding_similarity(a, b)
 
 
 # ---------------------------------------------------------------------------
@@ -146,18 +213,49 @@ class SharedRedisCache:
         7. Before returning a match, check _looks_like_false_hit(); if true,
            append to self.false_hit_log and return (None, best_score)
         """
-        return None, 0.0
+        if _is_uncacheable(query):
+            return None, 0.0
+        try:
+            key = f"{self.prefix}{self._query_hash(query)}"
+            exact = self._redis.hget(key, "response")
+            if exact is not None:
+                exact_q = self._redis.hget(key, "query") or ""
+                if not _looks_like_false_hit(query, exact_q):
+                    return exact, 1.0
+
+            best_value: str | None = None
+            best_key_query: str | None = None
+            best_score = 0.0
+            for k in self._redis.scan_iter(f"{self.prefix}*"):
+                cached_query = self._redis.hget(k, "query")
+                if not cached_query:
+                    continue
+                score = ResponseCache.similarity(query, cached_query)
+                if score > best_score:
+                    best_score = score
+                    best_value = self._redis.hget(k, "response")
+                    best_key_query = cached_query
+            if best_score >= self.similarity_threshold and best_key_query is not None:
+                if _looks_like_false_hit(query, best_key_query):
+                    self.false_hit_log.append(
+                        {"query": query, "cached_key": best_key_query, "score": best_score}
+                    )
+                    return None, best_score
+                return best_value, best_score
+            return None, best_score
+        except Exception:
+            return None, 0.0
 
     def set(self, query: str, value: str, metadata: dict[str, str] | None = None) -> None:
-        """Store a response in Redis with TTL.
-
-        TODO(student): Implement cache storage.  Suggested steps:
-        1. Return immediately if _is_uncacheable(query)
-        2. Build key: f"{self.prefix}{self._query_hash(query)}"
-        3. self._redis.hset(key, mapping={"query": query, "response": value})
-        4. self._redis.expire(key, self.ttl_seconds)
-        """
-        pass
+        """Store a response in Redis with TTL."""
+        if _is_uncacheable(query):
+            return
+        try:
+            key = f"{self.prefix}{self._query_hash(query)}"
+            self._redis.hset(key, mapping={"query": query, "response": value})
+            self._redis.expire(key, self.ttl_seconds)
+        except Exception:
+            return
 
     def flush(self) -> None:
         """Remove all entries with this cache prefix (for testing)."""

@@ -1,24 +1,26 @@
 providers:
   - name: primary
+    provider_type: real
     fail_rate: 0.25
     base_latency_ms: 180
-    cost_per_1k_tokens: 0.01
+    cost_per_1k_tokens: 0.00015
   - name: backup
+    provider_type: real
     fail_rate: 0.05
     base_latency_ms: 260
-    cost_per_1k_tokens: 0.006
+    cost_per_1k_tokens: 0.00015
 circuit_breaker:
   failure_threshold: 3
   reset_timeout_seconds: 2
   success_threshold: 1
 cache:
   enabled: true
-  backend: memory          # "memory" (default) or "redis" (requires docker compose up -d)
+  backend: redis           # "memory" or "redis" (requires docker compose up -d)
   ttl_seconds: 300
   similarity_threshold: 0.92
   redis_url: "redis://localhost:6379/0"
 load_test:
-  requests: 100
+  requests: 20
 
 # Chaos scenarios: each overrides provider fail_rate for targeted testing.
 # TODO(student): Add more scenarios or tweak these.

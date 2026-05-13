@@ -12,6 +12,7 @@ class ProviderConfig(BaseModel):
     fail_rate: float = Field(ge=0.0, le=1.0)
     base_latency_ms: int = Field(gt=0)
     cost_per_1k_tokens: float = Field(ge=0.0)
+    provider_type: str = "fake"  # "fake" or "real" (OpenAI gpt-4o-mini)
 
 
 class CircuitBreakerConfig(BaseModel):
